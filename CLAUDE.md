@@ -42,6 +42,8 @@ The script supports multiple storage backends (iCloud, Dropbox, Google Drive, Gi
   - `edit_profile()` - Safe profile editing with diff-based package management
   - `list_backups()` - Lists available backups by profile across storage types
   - `do_cleanup()` - Cleanup old backups across all profiles
+  - `do_adopt()` - Matches installed `.app` bundles to casks and hands them to Homebrew
+  - `do_auto()` - Installs/removes the shell hook and launchd agent for automatic backups
 - **Storage Detection**: `detect_backup_location()` and `detect_all_storages()` - Auto-detect available storage backends
 - **Interactive Setup**: Migration dialogs, storage selection, and profile management
 - **Helper Functions**: Profile validation, path generation, migration utilities, Brewfile parsing
@@ -57,8 +59,31 @@ The script supports multiple storage backends (iCloud, Dropbox, Google Drive, Gi
 - **Modular Functions**: Large functions split into focused helpers for better maintainability
 - **Metadata Tracking**: JSON metadata files track profile creation, sources, and migration history
 
+### App Adoption (`adopt`)
+- `brew-sync-cask-index` (Python) builds the cask index and scores each `.app`
+  against it; `brew-sync` consumes its TSV output. Installed beside `brew-sync`
+  in Homebrew's bin directory by `install.sh`.
+- Buckets: `adopt`, `replace`, `installer`, `app-store`, `unsure`, `managed`,
+  `bundled`, `no-cask`. The confidence gate (85) runs before every branch that
+  moves files.
+- **Invariant**: nothing is deleted. Every branch that has to make room moves the
+  bundle into `~/.config/brew-sync/recovery/<timestamp>/` first, and a failed
+  install undoes every move it made. `brew install --cask --force` must never
+  appear - `tests/adopt_test.sh` asserts this.
+- A session rule in `/etc/sudoers.d/brew-sync-session` is taken up front for
+  casks with `pkg`/`installer`/`preflight_steps`/`postflight_steps` artifacts,
+  validated with `visudo -c`, and removed by the EXIT trap.
+
+### Automatic Backups (`auto`)
+- Shell hook: a `brew()` wrapper appended to `~/.zshrc` / `~/.bashrc` /
+  `~/.bash_profile` between marker lines, backing up after mutating commands.
+- launchd agent `com.github.kyungw00k.brew-sync.watch` with `WatchPaths` on
+  Cellar, Caskroom and Taps, plus a daily `StartInterval`.
+- Both are removed by `auto off`, by `uninstall.sh`, and by `brew-sync uninstall`.
+
 ### Configuration Management
 - Config stored in `~/.config/brew-sync/`
+- `sudo_minutes` and `quit_wait` are single-value files read by `adopt`
 - Last storage preference saved in `last_storage` file
 - Profile structure: `backup_dir/profiles/{profile_name}/`
 - Migration state tracked in `backup_dir/.migration/migrated`
@@ -67,14 +92,21 @@ The script supports multiple storage backends (iCloud, Dropbox, Google Drive, Gi
 
 ## Development Notes
 
-- The script is ~3600+ lines of bash with comprehensive error handling
+- The script is ~4900+ lines of bash with comprehensive error handling
 - Profile-based architecture replaces legacy host-based system
 - Clean CLI interface with concise output and optional verbose mode
 - Safe profile editing system with diff-based change management
 - Interactive migration system handles existing user data safely
 - Extensive validation and helper functions for maintainability
 - Enhanced logging system with emoji-free, color-coded output
-- No formal test suite - testing is done manually with `--dry-run` flags
+- Tests live in `tests/` and run against stubs in a temp directory - they touch
+  neither `/Applications` nor Homebrew:
+  - `bash tests/adopt_test.sh` - the adoption path, including what is left on disk
+    when an install fails halfway through (which `--dry-run` never reaches)
+  - `python3 tests/classify_test.py` - the bucket classification and confidence gate
+  The suite sources `brew-sync` with `BREW_SYNC_LIB_ONLY=1`, which stops the
+  script before its command dispatch so its functions can be called directly.
+- Outside `tests/`, testing is done manually with `--dry-run` flags
 - Install/uninstall scripts handle Homebrew integration
 - Version management through GitHub releases with self-update capability
 - All operations support preview mode before execution

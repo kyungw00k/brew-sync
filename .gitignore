@@ -4,6 +4,10 @@ Brewfile.*
 *.backup
 *.bak
 
+# Python bytecode (tests/ and the cask matcher)
+__pycache__/
+*.pyc
+
 # Temporary files
 .DS_Store
 *.tmp

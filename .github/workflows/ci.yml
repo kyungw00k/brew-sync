@@ -1,0 +1,36 @@
+name: ci
+
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shellcheck
+        run: |
+          brew install shellcheck
+          # New code only; the rest of brew-sync predates shellcheck in CI.
+          shellcheck -S warning -e SC1091 tests/adopt_test.sh
+
+      - name: syntax
+        run: |
+          bash -n brew-sync
+          bash -n install.sh
+          bash -n uninstall.sh
+          python3 -m compileall -q brew-sync-cask-index tests/classify_test.py
+
+      # The tests run against stubs in a temp directory - they install nothing
+      # and never touch /Applications, unlike `adopt --dry-run`, which stops
+      # before the install loop and so never exercises that part.
+      - name: tests
+        run: |
+          python3 tests/classify_test.py
+          bash tests/adopt_test.sh
+
+      - name: smoke
+        run: |
+          ./brew-sync help
+          ./brew-sync auto status
+          ./brew-sync adopt --dry-run

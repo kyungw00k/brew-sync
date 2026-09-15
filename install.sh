@@ -71,6 +71,7 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FILES_TO_INSTALL=(
     "brew-sync"
+    "brew-sync-cask-index"
 )
 
 # Check if all required files exist locally
@@ -124,6 +125,8 @@ echo ""
 log_info "Usage:"
 log_info "  brew-sync backup      # Backup packages"
 log_info "  brew-sync restore     # Restore packages"
+log_info "  brew-sync adopt       # Hand installed apps over to Homebrew"
+log_info "  brew-sync auto on     # Back up after every brew change"
 log_info "  brew-sync list        # List available backups"
 log_info "  brew-sync update      # Update to latest version"
 log_info "  brew-sync uninstall   # Uninstall brew-sync"

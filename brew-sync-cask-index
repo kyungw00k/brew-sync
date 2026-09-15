@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""brew-sync: match installed .app bundles against Homebrew casks.
+
+Data source is Homebrew's local API cache (offline). When that is missing it
+falls back to https://formulae.brew.sh/api/cask.json. Writes TSV to stdout:
+
+    status  app_path  app_name  local_version  token  cask_version  kinds  confidence
+
+Statuses: adopt, replace, installer, app-store, unsure, managed, bundled, no-cask
+"""
+from __future__ import annotations
+
+import json
+import os
+import plistlib
+import re
+import subprocess
+import sys
+import urllib.request
+
+BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]*)(\.[A-Za-z0-9_-]+){2,}$")
+API_URL = "https://formulae.brew.sh/api/cask.json"
+
+
+# -- cask data source ----------------------------------------------------
+def _brew_cache() -> str:
+    try:
+        return subprocess.run(
+            ["brew", "--cache"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+    except Exception:
+        return os.path.expanduser("~/Library/Caches/Homebrew")
+
+
+def _load_local():
+    """Homebrew's cache: api/internal/packages.<platform>.jws.json.payload (JSONL)."""
+    base = os.path.join(_brew_cache(), "api", "internal")
+    if not os.path.isdir(base):
+        return None
+    for fn in sorted(os.listdir(base)):
+        if not fn.endswith(".payload"):
+            continue
+        try:
+            with open(os.path.join(base, fn), encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        blob = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(blob, dict) and isinstance(blob.get("casks"), dict):
+                        return blob["casks"]
+        except OSError:
+            continue
+    return None
+
+
+def _load_remote() -> dict:
+    with urllib.request.urlopen(API_URL, timeout=30) as resp:
+        data = json.load(resp)
+    out = {}
+    for c in data:
+        tok = c.get("token")
+        if tok:
+            out[tok] = c
+    return out
+
+
+def load_casks() -> dict:
+    casks = _load_local()
+    if casks:
+        return casks
+    print("brew-sync: no local cask cache, downloading cask.json...", file=sys.stderr)
+    return _load_remote()
+
+
+# -- artifact normalisation (the source has two possible shapes) ----------
+def artifacts_of(cask: dict) -> list:
+    """Return a list of (kind, value) pairs regardless of the source format."""
+    raw = cask.get("raw_artifacts")
+    if isinstance(raw, list):
+        out = []
+        for entry in raw:
+            if isinstance(entry, list) and entry:
+                out.append((str(entry[0]).lstrip(":"), entry[1] if len(entry) > 1 else None))
+        return out
+    out = []
+    for entry in cask.get("artifacts", []) or []:
+        if isinstance(entry, dict):
+            for k, v in entry.items():
+                out.append((str(k).lstrip(":"), v))
+    return out
+
+
+def walk_strings(node):
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            yield str(k).lstrip(":")
+            yield from walk_strings(v)
+    elif isinstance(node, (list, tuple)):
+        for v in node:
+            yield from walk_strings(v)
+
+
+def norm(text: str) -> str:
+    """'DisplayLink Manager.app' -> 'displaylinkmanager'"""
+    text = re.sub(r"\.app$", "", text or "", flags=re.I)
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
+def related(a: str, b: str, minlen: int = 4) -> bool:
+    """Whether two normalised names are lexically akin."""
+    if not a or not b:
+        return False
+    if len(a) < minlen or len(b) < minlen:
+        return a == b
+    return a.startswith(b) or b.startswith(a)
+
+
+# Stanzas that refer to a cask's own bundle identifiers - a strong signal.
+STRONG_UNINSTALL_KEYS = {"quit", "pkgutil", "launchctl", "signal", "login_item", "kext"}
+
+
+def build_index(casks: dict):
+    idx = {
+        "app": {},      # .app filename -> [token]
+        "name": {},     # normalised name/token -> [token]
+        "bid_strong": {},
+        "bid_weak": {},
+        "_names_of": {},
+    }
+    kinds = {}
+    cask_bids = {}
+
+    for token, cask in casks.items():
+        arts = artifacts_of(cask)
+        kinds[token] = {k for k, _ in arts}
+        bids = set()
+
+        own_names = [norm(token)]
+        idx["name"].setdefault(norm(token), []).append(token)
+        for n in cask.get("names") or []:
+            if isinstance(n, str):
+                idx["name"].setdefault(norm(n), []).append(token)
+                own_names.append(norm(n))
+        idx.setdefault("_names_of", {})[token] = own_names
+
+        for kind, val in arts:
+            if kind == "app":
+                names = val if isinstance(val, list) else [val]
+                for n in names:
+                    if isinstance(n, str) and n.lower().endswith(".app"):
+                        idx["app"].setdefault(os.path.basename(n).lower(), []).append(token)
+            elif kind in ("uninstall", "zap"):
+                strong = kind == "uninstall"
+                for key, value in _stanza_items(val):
+                    hard = strong and key in STRONG_UNINSTALL_KEYS
+                    for cand in _bundle_ids(value):
+                        bids.add(cand)
+                        bucket = "bid_strong" if hard else "bid_weak"
+                        idx[bucket].setdefault(cand, []).append(token)
+        cask_bids[token] = bids
+
+    return idx, kinds, cask_bids
+
+
+def _stanza_items(val):
+    """Yield (key, subtree) pairs for an uninstall/zap stanza."""
+    if isinstance(val, dict):
+        for k, v in val.items():
+            yield str(k).lstrip(":"), v
+    elif isinstance(val, (list, tuple)):
+        for entry in val:
+            yield from _stanza_items(entry)
+    else:
+        yield "", val
+
+
+def _bundle_ids(node):
+    for s in walk_strings(node):
+        cand = s.strip().rsplit("/", 1)[-1]
+        cand = re.sub(r"\.(savedState|plist|sfl\d*)$", "", cand)
+        if BUNDLE_ID_RE.match(cand):
+            yield cand.lower()
+
+
+def org_prefix(bid: str) -> str:
+    """'com.nordvpn.NordVPN' -> 'com.nordvpn' (the vendor)."""
+    parts = bid.split(".")
+    return ".".join(parts[:2]) if len(parts) >= 2 else bid
+
+
+def match_app(app: dict, idx, cask_bids, names_norm):
+    """Return (token, confidence 0-100).
+
+    Signals, strongest first: the .app filename declared by a cask's `app`
+    artifact, a bundle identifier from the cask's `uninstall` stanza, an exact
+    name match, lexical kinship, and finally a bundle identifier from `zap`.
+    Every candidate is then corrected for name agreement and for whether the
+    vendor (first two components of the bundle ID) actually matches.
+    """
+    app_norm = norm(app["name"])
+    candidates = {}
+
+    def offer(token: str, score: int):
+        if candidates.get(token, 0) < score:
+            candidates[token] = score
+
+    for t in idx["app"].get(app["name"].lower(), []):
+        offer(t, 100)
+    if app["bid"]:
+        for t in idx["bid_strong"].get(app["bid"], []):
+            offer(t, 90)
+    for t in idx["name"].get(app_norm, []):
+        offer(t, 85)
+    if app["bid"]:
+        for t in idx["bid_weak"].get(app["bid"], []):
+            offer(t, 55)
+    # Scan kindred names: 'DisplayLink Manager' -> cask 'displaylink'. An app may
+    # qualify a cask's name ('... Manager'), but a cask must not add words of its
+    # own ('safari' -> 'safari-technology-preview').
+    if len(app_norm) >= 5:
+        for key, toks in names_norm.items():
+            if len(key) < 5:
+                continue
+            if app_norm.startswith(key):
+                if len(app_norm) - len(key) > 8:
+                    continue
+            elif key.startswith(app_norm):
+                if len(key) - len(app_norm) > 2:
+                    continue
+            else:
+                continue
+            for t in toks:
+                offer(t, 70)
+
+    if not candidates:
+        return None, 0
+
+    scored = []
+    for token, base in candidates.items():
+        score = base
+        kin = related(app_norm, norm(token)) or any(
+            related(app_norm, n) for n in _cask_name_norms(token, idx)
+        )
+        score += 12 if kin else (-35 if base < 100 else -20)
+
+        bids = cask_bids.get(token, set())
+        if app["bid"] and bids:
+            org = org_prefix(app["bid"])
+            if not any(org_prefix(b) == org for b in bids):
+                score -= 40
+        scored.append((score, -len(token), token))
+
+    scored.sort(reverse=True)
+    best, _, token = scored[0]
+    return (token, max(0, min(best, 100))) if best >= 55 else (None, max(0, best))
+
+
+def _cask_name_norms(token: str, idx) -> list:
+    return idx["_names_of"].get(token, [])
+
+
+# -- scan of installed apps ----------------------------------------------
+def read_plist(app: str) -> dict:
+    try:
+        with open(os.path.join(app, "Contents", "Info.plist"), "rb") as fh:
+            return plistlib.load(fh)
+    except Exception:
+        return {}
+
+
+def scan_apps(dirs) -> list:
+    found = []
+    for d in dirs:
+        d = os.path.expanduser(d)
+        if not os.path.isdir(d):
+            continue
+        for name in sorted(os.listdir(d)):
+            if not name.endswith(".app"):
+                continue
+            path = os.path.join(d, name)
+            pl = read_plist(path)
+            bid = (pl.get("CFBundleIdentifier") or "").lower()
+            if bid.startswith("com.apple."):
+                continue
+            found.append(
+                {
+                    "path": path,
+                    "name": name,
+                    "bid": bid,
+                    "ver": pl.get("CFBundleShortVersionString") or pl.get("CFBundleVersion") or "",
+                    "mas": os.path.exists(os.path.join(path, "Contents", "_MASReceipt")),
+                }
+            )
+    return found
+
+
+def installed_casks() -> set:
+    try:
+        out = subprocess.run(
+            ["brew", "list", "--cask"], capture_output=True, text=True, check=True
+        ).stdout
+        return {line.strip() for line in out.splitlines() if line.strip()}
+    except Exception:
+        return set()
+
+
+def version_matches(local: str, cask_ver: str) -> bool:
+    if not local or not cask_ver:
+        return False
+    if local == cask_ver:
+        return True
+    # casks often carry "1.2.3,4567" or "1.2.3-build"
+    head = re.split(r"[,_]", cask_ver)[0]
+    return local == head or cask_ver.startswith(local + ",") or cask_ver.startswith(local + "-")
+
+
+def classify(app, token, cask, kinds, have, confidence) -> str:
+    # "managed" is the one branch allowed ahead of the confidence gate, because
+    # it is the one branch that leads to no action at all: it joins no --include-*
+    # set, so even a wrong match ends with nobody touching the app. The gate
+    # would do harm here - helper apps of installed casks (Jabra Firmware Update
+    # -> jabra-direct, 55 points) would land in "unsure".
+    if token in have:
+        return "managed"
+    # The confidence gate must stand BEFORE every branch that moves files. When
+    # it stood behind "app-store", a Mac App Store app matched at 55 points
+    # skipped the threshold and went straight to the replacement path, which
+    # takes its bundle out of /Applications.
+    if confidence < 85:
+        return "unsure"
+    if app["mas"]:
+        return "app-store"
+    k = kinds.get(token, set())
+    if not (k & {"app"}):
+        return "installer"    # pkg/installer - the vendor's own installer
+    return "adopt" if version_matches(app["ver"], cask.get("version", "")) else "replace"
+
+
+def main() -> int:
+    dirs = sys.argv[1:] or ["/Applications", "~/Applications"]
+    casks = load_casks()
+    idx, kinds, cask_bids = build_index(casks)
+    have = installed_casks()
+    names_norm = {k: v for k, v in idx["name"].items() if k}
+
+    rows = []
+    for app in scan_apps(dirs):
+        token, conf = match_app(app, idx, cask_bids, names_norm)
+        if not token:
+            rows.append(["no-cask", app["path"], app["name"], app["ver"], "", "", "", "0"])
+            continue
+        rows.append([
+            classify(app, token, casks[token], kinds, have, conf),
+            app["path"], app["name"], app["ver"], token,
+            str(casks[token].get("version", "")),
+            ",".join(sorted(kinds.get(token, set()))),
+            str(conf),
+        ])
+
+    # One cask matched to several .app bundles -> only the best is installable,
+    # the rest are helper apps shipped inside the same package.
+    seen = set()
+    for row in sorted(rows, key=lambda r: -int(r[7])):
+        tok = row[4]
+        if not tok or row[0] in ("no-cask", "managed"):
+            continue
+        if tok in seen:
+            row[0] = "bundled"
+        seen.add(tok)
+
+    for row in rows:
+        print("\t".join(row))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

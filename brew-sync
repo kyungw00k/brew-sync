@@ -36,6 +36,22 @@ MIGRATION_DIR=".migration"
 MIGRATION_FLAG="migrated"
 HOSTS_DIR="hosts"
 
+# App adoption configuration
+CASK_INDEX_NAME="brew-sync-cask-index"
+ADOPT_SUDOERS="/etc/sudoers.d/brew-sync-session"
+ADOPT_SUDOERS_OWNED=0
+ADOPT_SUDO_PID=""
+ADOPT_TMPDIR=""
+ADOPT_RECOVERY_BASE="$BREW_SYNC_CONFIG_DIR/recovery"
+ADOPT_SUDO_MINUTES_FILE="$BREW_SYNC_CONFIG_DIR/sudo_minutes"
+ADOPT_QUIT_WAIT_FILE="$BREW_SYNC_CONFIG_DIR/quit_wait"
+
+# Automatic backup configuration
+AUTO_AGENT_LABEL="com.github.kyungw00k.brew-sync.watch"
+AUTO_AGENT_PLIST="$HOME/Library/LaunchAgents/$AUTO_AGENT_LABEL.plist"
+AUTO_HOOK_MARK="# >>> brew-sync auto-backup >>>"
+AUTO_HOOK_END="# <<< brew-sync auto-backup <<<"
+
 # Color settings
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -1410,6 +1426,8 @@ usage() {
     echo "  set <profile>                 Set default profile"
     echo "  remove <profile>              Remove profile"
     echo "  profile                       Profile management (deprecated - use above)"
+    echo "  adopt                         Hand installed .app bundles over to Homebrew"
+    echo "  auto [on|off|status]          Back up automatically after every brew change"
     echo "  cleanup [options]             Clean up old backup files"
     echo "  update                        Update to latest version"
     echo "  uninstall                     Uninstall brew-sync"
@@ -1421,6 +1439,8 @@ usage() {
     echo "  brew-sync status              # Show all profiles"
     echo "  brew-sync edit work           # Edit work profile"
     echo "  brew-sync set work            # Set work as default"
+    echo "  brew-sync adopt --dry-run     # See which apps brew could take over"
+    echo "  brew-sync auto on             # Back up after every brew change"
     echo ""
     echo "Note: [profile] is optional - uses default profile if not specified"
     echo ""
@@ -1428,7 +1448,7 @@ usage() {
     echo "  brew-sync <command> --help    # Show command-specific help"
     echo ""
     echo "Commands with --help support:"
-    echo "  backup, restore, status, history, rollback, edit, set, remove, cleanup, update"
+    echo "  backup, restore, status, history, rollback, edit, set, remove, adopt, auto, cleanup, update"
 }
 
 # Function: Print backup usage
@@ -3968,13 +3988,23 @@ uninstall_brew_sync() {
     
     case "$response" in
         [yY][eE][sS]|[yY])
-            # Remove the script
+            # Turn off automatic backups first. A leftover brew() wrapper in a
+            # startup file would keep calling a binary that is about to go away.
+            auto_hook_uninstall
+            auto_agent_uninstall
+
+            # Remove the script and the cask matcher installed beside it
             if [ -w "$install_dir" ]; then
-                rm -f "$script_path"
+                rm -f "$script_path" "$install_dir/$CASK_INDEX_NAME"
                 log_success "brew-sync has been uninstalled successfully"
             else
-                sudo rm -f "$script_path"
+                sudo rm -f "$script_path" "$install_dir/$CASK_INDEX_NAME"
                 log_success "brew-sync has been uninstalled successfully (with sudo)"
+            fi
+
+            if [ -e "$ADOPT_SUDOERS" ]; then
+                log_warning "A leftover session sudo rule is present: $ADOPT_SUDOERS"
+                log_info "Remove it with: sudo rm $ADOPT_SUDOERS"
             fi
             
             log_info "Note: Your backup files remain untouched."
@@ -4122,6 +4152,865 @@ show_version() {
     echo "Modified: $mod_date"
 }
 
+# =========================================================================
+# App adoption: hand manually-installed .app bundles over to Homebrew
+# =========================================================================
+
+# Function: Read a single-value setting file, falling back to a default
+read_setting() {
+    local file="$1" default="$2" value=""
+    if [ -f "$file" ]; then
+        value=$(head -n1 "$file" 2>/dev/null | tr -d '[:space:]')
+    fi
+    printf '%s' "${value:-$default}"
+}
+
+# Function: Locate the cask matcher shipped next to this script
+find_cask_index() {
+    local self_dir candidate
+    self_dir=$(cd "$(dirname "$SCRIPT_PATH")" 2>/dev/null && pwd) || self_dir=""
+    for candidate in \
+        "$self_dir/$CASK_INDEX_NAME" \
+        "/opt/homebrew/bin/$CASK_INDEX_NAME" \
+        "/usr/local/bin/$CASK_INDEX_NAME"; do
+        if [ -n "$candidate" ] && [ -f "$candidate" ]; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# -- session cleanup ------------------------------------------------------
+# One EXIT trap for the whole process. The session sudo rule has to disappear
+# even when a run falls over partway through.
+adopt_cleanup() {
+    adopt_sudo_end
+    if [ -n "$ADOPT_TMPDIR" ] && [ -d "$ADOPT_TMPDIR" ]; then
+        rm -rf "$ADOPT_TMPDIR"
+    fi
+    if [ -n "$ADOPT_SUDO_PID" ]; then
+        kill "$ADOPT_SUDO_PID" 2>/dev/null || true
+    fi
+    return 0
+}
+trap adopt_cleanup EXIT
+
+adopt_tmpdir() {
+    if [ -z "$ADOPT_TMPDIR" ]; then
+        ADOPT_TMPDIR=$(mktemp -d)
+    fi
+    printf '%s' "$ADOPT_TMPDIR"
+}
+
+# -- the sudo guard -------------------------------------------------------
+# Installing a cask can need sudo partway through. When sudo has no way to ask
+# for a password, Homebrew rolls back by DELETING the app and purging its
+# backup, leaving the user with nothing. So the ticket has to be valid BEFORE
+# anything is touched.
+#
+# Two things break the naive approach:
+#
+#  * macOS ties the sudo ticket to a terminal (tty_tickets), and Homebrew runs
+#    the pre/postflight steps of some casks in a separate pseudo-terminal. That
+#    sudo asks for a password in a PTY nobody is watching, so the install hangs
+#    forever - and interrupting it risks the rollback that deletes the app.
+#  * The ticket expires after a few minutes, so a long install asks again.
+#
+# A session rule in sudoers.d solves both: the password is entered once and
+# applies across terminals. The file is validated before being installed and
+# removed on exit.
+adopt_sudo_begin() {
+    [ -d /etc/sudoers.d ] || return 1
+
+    if [ -e "$ADOPT_SUDOERS" ]; then
+        # Left over from a run that never got to clean up (kill -9, reboot). We
+        # do not remove somebody else's rule, but we do not pretend it is absent.
+        log_warning "A rule from a previous run is still in place: $ADOPT_SUDOERS"
+        log_info "  Remove it when this run finishes: brew-sync adopt --sudo-clean"
+        return 0
+    fi
+
+    local minutes user tmp
+    # The configured value used to land in the sudoers file verbatim. `visudo -c`
+    # does not help: "30, !authenticate" is syntactically valid and switches the
+    # password prompt off. Only digits get through.
+    minutes=$(read_setting "$ADOPT_SUDO_MINUTES_FILE" "30")
+    case "$minutes" in
+        ''|*[!0-9]*)
+            log_warning "sudo_minutes='$minutes' is not a number - not installing a sudo rule."
+            return 1
+            ;;
+    esac
+
+    # The rule applies only to the user who started the adoption. Without that,
+    # `Defaults !tty_tickets` loosens sudo for EVERY account on this Mac - and
+    # the file can outlive a run that was killed from outside.
+    user=$(id -un)
+    case "$user" in
+        ''|*[!A-Za-z0-9._-]*)
+            log_warning "Unusual user name '$user' - not installing a sudo rule."
+            return 1
+            ;;
+    esac
+
+    tmp="$(adopt_tmpdir)/sudoers"
+    {
+        printf '# brew-sync - rule for the duration of the install, removed afterwards.\n'
+        printf 'Defaults:%s !tty_tickets\n' "$user"
+        printf 'Defaults:%s timestamp_timeout=%s\n' "$user" "$minutes"
+    } > "$tmp"
+
+    # A malformed file in sudoers.d can lock sudo out system-wide.
+    if ! visudo -c -f "$tmp" >/dev/null 2>&1; then
+        log_warning "The sudo rule failed validation - you will be asked every time."
+        return 1
+    fi
+
+    sudo install -m 0440 -o root -g wheel "$tmp" "$ADOPT_SUDOERS" 2>/dev/null || return 1
+    ADOPT_SUDOERS_OWNED=1
+    log_success "Password remembered for $minutes min, postflight steps included."
+    return 0
+}
+
+adopt_sudo_end() {
+    [ "${ADOPT_SUDOERS_OWNED:-0}" = "1" ] || return 0
+    ADOPT_SUDOERS_OWNED=0
+    if sudo -n rm -f "$ADOPT_SUDOERS" 2>/dev/null; then
+        return 0
+    fi
+    if sudo rm -f "$ADOPT_SUDOERS" 2>/dev/null; then
+        return 0
+    fi
+    log_warning "The rule $ADOPT_SUDOERS is still there - remove it: brew-sync adopt --sudo-clean"
+    return 0
+}
+
+adopt_sudo_status() {
+    if [ -e "$ADOPT_SUDOERS" ]; then
+        log_warning "Active session rule: $ADOPT_SUDOERS"
+        log_info "  Remove it with: brew-sync adopt --sudo-clean"
+    else
+        log_success "No brew-sync session rules in place."
+    fi
+    return 0
+}
+
+adopt_sudo_clean() {
+    if sudo rm -f "$ADOPT_SUDOERS"; then
+        log_success "Removed $ADOPT_SUDOERS"
+        return 0
+    fi
+    log_error "Failed to remove $ADOPT_SUDOERS"
+    return 1
+}
+
+adopt_ensure_sudo() {
+    # The keep-alive has to start even when a ticket already exists, otherwise it
+    # expires mid-install and Homebrew asks for the password again.
+    if ! sudo -n true 2>/dev/null; then
+        [ -t 0 ] || return 1
+        log_info "Some casks need sudo (Homebrew asks partway through the install)."
+        sudo -v || return 1
+    fi
+
+    adopt_sudo_begin || true
+
+    ( while kill -0 "$$" 2>/dev/null; do sudo -n true 2>/dev/null; sleep 50; done ) &
+    ADOPT_SUDO_PID=$!
+    return 0
+}
+
+# sudo is only needed for casks with a vendor installer or pre/postflight steps.
+# A plain `app` + `zap` cask installs entirely as the user, so there is no reason
+# to gate it on a sudo ticket.
+ADOPT_SUDO_ARTIFACTS='pkg|installer|preflight_steps|postflight_steps'
+
+adopt_needs_sudo() {
+    printf '%s' "$1" | tr ',' '\n' | grep -qE "^($ADOPT_SUDO_ARTIFACTS)$"
+}
+
+# -- running apps ---------------------------------------------------------
+# The app path is handed to `pgrep -f` as a regular expression, so dots and
+# pluses ('logi-options+.app') have to be escaped.
+adopt_app_pattern() {
+    printf '%s/Contents/MacOS/' "$1" | sed 's/[][\\.*^$+?(){}|]/\\&/g'
+}
+
+adopt_app_running() {
+    pgrep -qf "$(adopt_app_pattern "$1")"
+}
+
+adopt_quit_app() {
+    local bid_or_name="$1"
+    osascript -e "tell application id \"$bid_or_name\" to quit" >/dev/null 2>&1 \
+        || osascript -e "tell application \"$bid_or_name\" to quit" >/dev/null 2>&1 \
+        || true
+    return 0
+}
+
+# Apps closed for the install, to be reopened at the end.
+ADOPT_RELAUNCH=()
+
+# Close an app nicely, then by force if it will not budge. Only reports failure
+# when the process survived both.
+adopt_stop_app() {
+    local path="$1" name="$2" pat left
+    adopt_app_running "$path" || return 0
+    pat=$(adopt_app_pattern "$path")
+
+    log_info "Closing ${name%.app}"
+    adopt_quit_app "${name%.app}"
+    left=$(read_setting "$ADOPT_QUIT_WAIT_FILE" "15")
+    case "$left" in ''|*[!0-9]*) left=15 ;; esac
+    while [ "$left" -gt 0 ] && adopt_app_running "$path"; do
+        sleep 1
+        left=$((left - 1))
+    done
+
+    if adopt_app_running "$path"; then
+        log_warning "${name%.app} did not respond - sending TERM"
+        pkill -f "$pat" 2>/dev/null || true
+        sleep 3
+    fi
+    if adopt_app_running "$path"; then
+        log_warning "${name%.app} is still running - sending KILL"
+        pkill -9 -f "$pat" 2>/dev/null || true
+        sleep 2
+    fi
+
+    if adopt_app_running "$path"; then
+        log_warning "Could not close ${name%.app}"
+        return 1
+    fi
+    ADOPT_RELAUNCH[${#ADOPT_RELAUNCH[@]}]="${name%.app}"
+    return 0
+}
+
+adopt_relaunch_apps() {
+    [ ${#ADOPT_RELAUNCH[@]} -gt 0 ] || return 0
+    local a
+    log_info "Reopening: ${ADOPT_RELAUNCH[*]}"
+    for a in "${ADOPT_RELAUNCH[@]}"; do
+        open -a "$a" >/dev/null 2>&1 || log_warning "Could not reopen $a"
+    done
+    ADOPT_RELAUNCH=()
+    return 0
+}
+
+# -- scan report ----------------------------------------------------------
+adopt_status_label() {
+    case "$1" in
+        adopt)     printf 'to adopt' ;;
+        replace)   printf 'to replace' ;;
+        installer) printf 'vendor installer' ;;
+        app-store) printf 'App Store' ;;
+        unsure)    printf 'unsure' ;;
+        managed)   printf 'already in brew' ;;
+        bundled)   printf 'part of another cask' ;;
+        no-cask)   printf 'no cask' ;;
+        *)         printf '%s' "$1" ;;
+    esac
+}
+
+adopt_scan_table() {
+    local scan="$1" st rows count
+    for st in adopt replace installer unsure app-store managed bundled no-cask; do
+        rows=$(awk -F'\t' -v s="$st" '$1==s' "$scan")
+        [ -n "$rows" ] || continue
+        count=$(printf '%s\n' "$rows" | wc -l | tr -d ' ')
+        case "$st" in
+            adopt|replace|installer)
+                echo ""
+                echo -e "${GREEN}$(adopt_status_label "$st") ($count)${NC}"
+                ;;
+            unsure|app-store)
+                echo ""
+                echo -e "${YELLOW}$(adopt_status_label "$st") ($count)${NC}"
+                ;;
+            *)
+                echo ""
+                echo -e "${BLUE}$(adopt_status_label "$st") ($count)${NC}"
+                ;;
+        esac
+        if [ "$st" = "no-cask" ]; then
+            printf '%s\n' "$rows" | awk -F'\t' '{n=$3; sub(/\.app$/,"",n); print n}' \
+                | paste -sd, - | sed 's/,/, /g' | fold -sw 74 | sed 's/^/  /'
+        else
+            printf '%s\n' "$rows" | awk -F'\t' \
+                '{name=$3; sub(/\.app$/,"",name); printf "  %-34s %-18s -> %s\n", name, ($4==""?"?":$4), $5}'
+        fi
+    done
+    return 0
+}
+
+# -- moving apps out of the way -------------------------------------------
+# The directory Homebrew installs cask apps into.
+adopt_cask_appdir() {
+    local d
+    d=$(printf '%s' "${HOMEBREW_CASK_OPTS:-}" | sed -n 's/.*--appdir[= ]\([^ ]*\).*/\1/p')
+    printf '%s' "${d:-/Applications}"
+}
+
+# Where versions taken out of the install path wait. One directory per run, with
+# a timestamp in the name. Not the Trash: a rollback has to land on a path known
+# in advance, and the Trash is per-volume and renames files on a name collision,
+# so an undo cannot be built on it. The directory survives the run; the user
+# removes it once the new version has proven itself.
+ADOPT_RECOVERY=""
+
+# Sets ADOPT_RECOVERY rather than printing the path: read through $(...) it would
+# be set in a subshell, and the run summary would then have nothing to show.
+adopt_recovery_dir() {
+    if [ -z "$ADOPT_RECOVERY" ]; then
+        ADOPT_RECOVERY="$ADOPT_RECOVERY_BASE/$(date '+%Y-%m-%d_%H%M%S')"
+    fi
+    mkdir -p "$ADOPT_RECOVERY"
+}
+
+# Moves made by one install, to be undone if it fails: "target<TAB>source", in
+# the order they happened.
+ADOPT_UNDO=()
+
+# mv that records the move. An app can be owned by root (App Store, a vendor
+# installer), hence the fallback.
+adopt_move_tracked() {
+    local src="$1" dst="$2"
+    mv "$src" "$dst" 2>/dev/null || sudo mv "$src" "$dst" || return 1
+    ADOPT_UNDO[${#ADOPT_UNDO[@]}]="$dst"$'\t'"$src"
+    return 0
+}
+
+# Called after EVERY failed install - this is the way back. If the app vanished
+# anyway (a vendor installer can tidy up in its own way) we say so outright
+# rather than pretending everything is back in place.
+adopt_undo_moves() {
+    [ ${#ADOPT_UNDO[@]} -gt 0 ] || return 0
+    local i dst src
+    for (( i = ${#ADOPT_UNDO[@]} - 1; i >= 0; i-- )); do
+        dst="${ADOPT_UNDO[$i]%%$'\t'*}"
+        src="${ADOPT_UNDO[$i]#*$'\t'}"
+        if [ ! -e "$dst" ]; then
+            log_warning "Nothing to undo - $dst is gone (removed by Homebrew?)"
+            continue
+        fi
+        if [ -e "$src" ]; then
+            log_warning "Not restoring to $src - something is there already. Previous version: $dst"
+            continue
+        fi
+        if mv "$dst" "$src" 2>/dev/null || sudo mv "$dst" "$src"; then
+            log_info "Restored $src"
+        else
+            log_warning "Could not restore $src - it is in $dst"
+        fi
+    done
+    ADOPT_UNDO=()
+    return 0
+}
+
+# Takes an app out of the install path instead of deleting it.
+adopt_stash_app() {
+    local path="$1" name="$2" dir
+    if ! adopt_recovery_dir; then
+        log_warning "Could not create the recovery directory"
+        return 1
+    fi
+    dir="$ADOPT_RECOVERY"
+    if [ -e "$dir/$name" ]; then
+        log_warning "$dir/$name already exists - leaving $path alone"
+        return 1
+    fi
+    log_info "Setting $name aside in $dir"
+    if ! adopt_move_tracked "$path" "$dir/$name"; then
+        log_warning "Could not set $path aside"
+        return 1
+    fi
+    return 0
+}
+
+# `--adopt` only looks for apps in appdir. Apps in ~/Applications have to be
+# moved there first, otherwise brew installs a second copy.
+adopt_relocate_if_needed() {
+    local path="$1" name="$2" appdir
+    appdir=$(adopt_cask_appdir)
+    [ "$(dirname "$path")" = "$appdir" ] && return 0
+    if [ -e "$appdir/$name" ]; then
+        log_warning "$appdir/$name already exists - skipping the move from $(dirname "$path")"
+        return 1
+    fi
+    log_info "Moving $name to $appdir"
+    adopt_move_tracked "$path" "$appdir/$name"
+}
+
+# The order is always the same and has no exception: download, set the old copy
+# aside, then install. If any of those steps fails, `adopt_undo_moves` reverses
+# everything this function moved.
+#
+# What is NOT here and must not be: `brew install --cask --force`. `--force`
+# deletes whatever occupies the target (Homebrew, cask/artifact/moved.rb:
+# `delete(target)`) and keeps no copy of it - after a failed install the user is
+# left with no app and `adopt_undo_moves` has nothing to restore. So we install
+# without it: a target that is still occupied means something was NOT set aside,
+# and the install is then supposed to fail rather than delete blind.
+adopt_install_one() {
+    local status="$1" token="$2" path="$3" name="$4" rc=0
+    ADOPT_UNDO=()
+    case "$status" in
+        adopt)
+            # `--adopt` takes over a directory already in appdir - it deletes
+            # nothing, and refuses outright when the contents differ from the
+            # downloaded version. There is nothing to set aside.
+            adopt_relocate_if_needed "$path" "$name" || return 1
+            brew install --cask --adopt "$token" || rc=1
+            ;;
+        replace|installer|app-store)
+            # Download BEFORE anything moves: a dropped connection or a cask that
+            # vanished from its tap must not leave the user with an empty
+            # /Applications.
+            brew fetch --cask "$token" || return 1
+            adopt_quit_app "${name%.app}"
+            sleep 1
+            # A rollback point is mandatory. No copy ABORTS the adoption - a
+            # warning is not a safeguard.
+            adopt_stash_app "$path" "$name" || return 1
+            brew install --cask "$token" || rc=1
+            ;;
+        *)
+            log_warning "No idea how to adopt status '$status' - skipping ${name%.app}"
+            return 1
+            ;;
+    esac
+    if [ "$rc" -ne 0 ]; then
+        adopt_undo_moves
+        return 1
+    fi
+    return 0
+}
+
+# -- the command ----------------------------------------------------------
+do_adopt() {
+    local dry=0 include_mas=0 include_unsure=0 assume_yes=0 quit_running=0
+    local scan matcher todo count wanted have_sudo=0 rc=0
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -d|--dry-run)      dry=1 ;;
+            --include-mas)     include_mas=1 ;;
+            --include-unsure)  include_unsure=1 ;;
+            -q|--quit)         quit_running=1 ;;
+            -y|--yes)          assume_yes=1 ;;
+            -v|--verbose)      VERBOSE=true ;;
+            --sudo-status)     adopt_sudo_status; return 0 ;;
+            --sudo-clean)      adopt_sudo_clean; return $? ;;
+            -h|--help)         adopt_usage; return 0 ;;
+            *)
+                log_error "Unknown adopt option: $1"
+                adopt_usage
+                exit 1
+                ;;
+        esac
+        shift
+    done
+
+    if ! command -v brew >/dev/null 2>&1; then
+        log_error "Homebrew is not installed."
+        exit 1
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        log_error "python3 is required for app adoption."
+        exit 1
+    fi
+    if ! matcher=$(find_cask_index); then
+        log_error "Could not find $CASK_INDEX_NAME next to brew-sync."
+        log_info "Reinstall brew-sync so the matcher is installed alongside it."
+        exit 1
+    fi
+
+    scan="$(adopt_tmpdir)/scan.tsv"
+    log_info "Scanning /Applications and ~/Applications..."
+    if ! python3 "$matcher" > "$scan"; then
+        log_error "Scan failed."
+        exit 1
+    fi
+
+    adopt_scan_table "$scan"
+
+    wanted="adopt replace installer"
+    if [ "$include_unsure" -eq 1 ]; then
+        wanted="$wanted unsure"
+    fi
+    if [ "$include_mas" -eq 1 ]; then
+        wanted="$wanted app-store"
+    fi
+
+    todo=$(awk -F'\t' -v w=" $wanted " 'index(w, " "$1" ")' "$scan")
+    if [ -z "$todo" ]; then
+        echo ""
+        log_success "Nothing to adopt."
+        if [ "$include_unsure" -eq 0 ]; then
+            log_info "  Hint: --include-unsure covers matches flagged as unsure."
+        fi
+        return 0
+    fi
+
+    count=$(printf '%s\n' "$todo" | wc -l | tr -d ' ')
+    echo ""
+    if [ "$dry" -eq 1 ]; then
+        log_info "=== DRY RUN mode ==="
+        echo "Nothing will be changed ($count to do)."
+        echo ""
+        echo "To proceed: brew-sync adopt"
+        return 0
+    fi
+
+    if [ "$include_mas" -eq 1 ]; then
+        log_warning "--include-mas will REPLACE App Store versions with the brew ones."
+        log_info "  The old copy goes to $ADOPT_RECOVERY_BASE/ - nothing is deleted."
+    fi
+    if [ "$assume_yes" -eq 0 ]; then
+        if [ ! -t 0 ]; then
+            log_error "No terminal to confirm at - use --yes."
+            exit 1
+        fi
+        local answer
+        printf 'Adopt %s app(s)? [y/N] ' "$count"
+        read -r answer
+        case "$answer" in
+            [yY]*) ;;
+            *) log_info "Cancelled."; return 0 ;;
+        esac
+    fi
+
+    if printf '%s\n' "$todo" | awk -F'\t' '{print $7}' \
+        | grep -qE "(^|,)($ADOPT_SUDO_ARTIFACTS)(,|$)"; then
+        if adopt_ensure_sudo; then
+            have_sudo=1
+        fi
+    fi
+
+    local done_ok=() done_err=() deferred_sudo=() deferred_run=()
+    # shellcheck disable=SC2034  # ver/cver/conf are read to keep the TSV columns aligned
+    local status path name ver token cver kinds conf
+    # The list goes through descriptor 3, not stdin. `brew install` reads stdin
+    # (confirmations, installer questions) and, fed with `<<<`, would eat the
+    # following lines of the list - some apps silently dropped out of the run,
+    # landing in neither the successes, the failures, nor the deferrals.
+    while IFS=$'\t' read -r status path name ver token cver kinds conf <&3; do
+        [ -n "$token" ] || continue
+
+        if adopt_needs_sudo "$kinds" && [ "$have_sudo" -eq 0 ]; then
+            deferred_sudo[${#deferred_sudo[@]}]="$token"
+            continue
+        fi
+        # Replacing the bundle of a running app can corrupt it. Adoption touches
+        # no files, so it is safe - unless it needs a move first.
+        if adopt_app_running "$path" && { [ "$status" != "adopt" ] \
+            || [ "$(dirname "$path")" != "$(adopt_cask_appdir)" ]; }; then
+            if [ "$quit_running" -eq 1 ]; then
+                if ! adopt_stop_app "$path" "$name"; then
+                    deferred_run[${#deferred_run[@]}]="${name%.app}"
+                    continue
+                fi
+            else
+                deferred_run[${#deferred_run[@]}]="${name%.app}"
+                continue
+            fi
+        fi
+
+        echo ""
+        echo -e "${BLUE}---- ${name%.app} -> $token${NC}"
+        if adopt_install_one "$status" "$token" "$path" "$name"; then
+            done_ok[${#done_ok[@]}]="$token"
+        else
+            done_err[${#done_err[@]}]="$token"
+        fi
+    done 3<<< "$todo"
+
+    # The exit code has to tell the truth: `brew-sync adopt -y || exit 1` in a
+    # provisioning script must see every item that was not adopted - deferrals
+    # included.
+    echo ""
+    log_success "Adopted (${#done_ok[@]}): ${done_ok[*]:-none}"
+    if [ ${#done_err[@]} -gt 0 ]; then
+        rc=1
+        log_warning "Failed (${#done_err[@]}): ${done_err[*]}"
+        log_info "  Retry by hand: brew install --cask ${done_err[*]}"
+    fi
+    if [ ${#deferred_sudo[@]} -gt 0 ]; then
+        rc=1
+        log_warning "Needs sudo (${#deferred_sudo[@]}): ${deferred_sudo[*]}"
+        log_info "  In a terminal: sudo -v && brew-sync adopt"
+    fi
+    if [ ${#deferred_run[@]} -gt 0 ]; then
+        rc=1
+        log_warning "App is running (${#deferred_run[@]}): ${deferred_run[*]}"
+        log_info "  Close them and retry, or let brew-sync do it: brew-sync adopt --quit"
+    fi
+    # After a rollback the directory is empty - then there is nothing to report,
+    # only to tidy up.
+    if [ -n "$ADOPT_RECOVERY" ] && [ -d "$ADOPT_RECOVERY" ]; then
+        if [ -n "$(ls -A "$ADOPT_RECOVERY" 2>/dev/null)" ]; then
+            log_warning "Previous versions are waiting in: $ADOPT_RECOVERY"
+            log_info "  Check the new ones work, then remove that directory."
+        else
+            rmdir "$ADOPT_RECOVERY" 2>/dev/null || true
+        fi
+    fi
+
+    adopt_relaunch_apps
+
+    # Refresh the backup so the newly adopted casks land in the Brewfile. Run as
+    # a subprocess: do_backup exits the script on failure, which must not take
+    # the adoption summary down with it.
+    if [ ${#done_ok[@]} -gt 0 ]; then
+        log_info "Refreshing the backup..."
+        "$SCRIPT_PATH" backup || rc=1
+    fi
+    return "$rc"
+}
+
+adopt_usage() {
+    echo "Usage: brew-sync adopt [options]"
+    echo ""
+    echo "Hands manually-installed .app bundles over to Homebrew: scans"
+    echo "/Applications and ~/Applications, matches each bundle against the cask"
+    echo "catalogue, and installs the matching cask - reusing the copy already on"
+    echo "disk where the versions line up."
+    echo ""
+    echo "Options:"
+    echo "  -d, --dry-run        Show the scan and stop, changing nothing"
+    echo "  -q, --quit           Close running apps first and reopen them afterwards"
+    echo "  -y, --yes            Do not ask for confirmation"
+    echo "      --include-unsure Also adopt matches below the confidence threshold"
+    echo "      --include-mas    Also replace App Store versions with cask versions"
+    echo "  -v, --verbose        Show detailed progress information"
+    echo "      --sudo-status    Report whether a session sudo rule is in place"
+    echo "      --sudo-clean     Remove a leftover session sudo rule"
+    echo "  -h, --help           Show this help"
+    echo ""
+    echo "Buckets:"
+    echo "  to adopt             versions match - adopted in place, no download"
+    echo "  to replace           versions differ - download, set the old copy aside, install"
+    echo "  vendor installer     the cask ships a pkg - runs the vendor's installer"
+    echo "  unsure               confidence below 85 - only with --include-unsure"
+    echo "  App Store            confident match plus a _MASReceipt - only with --include-mas"
+    echo "  part of another cask helper app of a cask already listed - never touched"
+    echo "  no cask              no match - never touched"
+    echo ""
+    echo "Nothing is deleted: every bucket that has to make room MOVES the existing"
+    echo "bundle into $ADOPT_RECOVERY_BASE/<timestamp>/ first and prints"
+    echo "where it went. A failed install undoes every move it made."
+    echo ""
+    echo "Examples:"
+    echo "  brew-sync adopt --dry-run           # See what would happen"
+    echo "  brew-sync adopt                     # Adopt the confident matches"
+    echo "  brew-sync adopt --quit              # Close running apps as needed"
+    echo "  brew-sync adopt -y --include-unsure # Unattended, wider net"
+}
+
+# =========================================================================
+# Automatic backup after every mutating brew command
+# =========================================================================
+
+# Function: Find the shell startup files to hook into
+auto_shell_rc_files() {
+    local f
+    for f in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile"; do
+        [ -f "$f" ] && printf '%s\n' "$f"
+    done
+    # If none exist, create the one matching the current shell.
+    case "$SHELL" in
+        *zsh)  [ -f "$HOME/.zshrc" ]  || printf '%s\n' "$HOME/.zshrc" ;;
+        *bash) [ -f "$HOME/.bashrc" ] || printf '%s\n' "$HOME/.bashrc" ;;
+    esac
+    return 0
+}
+
+auto_hook_status() {
+    local f
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        if [ -f "$f" ] && grep -qF "$AUTO_HOOK_MARK" "$f"; then
+            printf 'enabled (%s)' "${f/#$HOME/~}"
+            return 0
+        fi
+    done < <(auto_shell_rc_files)
+    printf 'disabled'
+    return 0
+}
+
+auto_agent_status() {
+    if launchctl print "gui/$UID/$AUTO_AGENT_LABEL" >/dev/null 2>&1; then
+        printf 'enabled'
+    else
+        printf 'disabled'
+    fi
+    return 0
+}
+
+auto_hook_block() {
+    cat <<'HOOK'
+# >>> brew-sync auto-backup >>>
+# Refreshes the brew-sync backup after every brew command that changes state.
+# Remove with: brew-sync auto off
+brew() {
+  command brew "$@"
+  local __bs_rc=$?
+  if [ $__bs_rc -eq 0 ]; then
+    case "${1-}" in
+      install|uninstall|remove|rm|upgrade|reinstall|tap|untap|link|unlink|pin|unpin)
+        ( brew-sync backup >/dev/null 2>&1 & ) ;;
+    esac
+  fi
+  return $__bs_rc
+}
+# <<< brew-sync auto-backup <<<
+HOOK
+}
+
+auto_hook_install() {
+    local installed=0 f
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        if [ -f "$f" ] && grep -qF "$AUTO_HOOK_MARK" "$f"; then
+            log_verbose "already installed: ${f/#$HOME/~}"
+            installed=1
+            continue
+        fi
+        { printf '\n'; auto_hook_block; } >> "$f"
+        log_success "Hook added to ${f/#$HOME/~}"
+        installed=1
+    done < <(auto_shell_rc_files)
+    if [ "$installed" -eq 0 ]; then
+        log_warning "No shell startup file found."
+    fi
+    return 0
+}
+
+auto_hook_uninstall() {
+    local f tmp
+    while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        [ -f "$f" ] || continue
+        grep -qF "$AUTO_HOOK_MARK" "$f" || continue
+        tmp=$(mktemp)
+        awk -v s="$AUTO_HOOK_MARK" -v e="$AUTO_HOOK_END" \
+            '$0==s{skip=1} !skip{print} $0==e{skip=0}' "$f" > "$tmp"
+        mv "$tmp" "$f"
+        log_success "Hook removed from ${f/#$HOME/~}"
+    done < <(auto_shell_rc_files)
+    return 0
+}
+
+# launchd is the backstop for brew run outside an interactive shell.
+auto_agent_install() {
+    local prefix self
+    prefix=$(brew --prefix)
+    self=$(cd "$(dirname "$SCRIPT_PATH")" 2>/dev/null && pwd)/$(basename "$SCRIPT_PATH")
+    mkdir -p "$HOME/Library/LaunchAgents" "$BREW_SYNC_CONFIG_DIR"
+    cat > "$AUTO_AGENT_PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$AUTO_AGENT_LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$self</string>
+    <string>backup</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>$prefix/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOMEBREW_NO_AUTO_UPDATE</key><string>1</string>
+  </dict>
+  <key>WatchPaths</key>
+  <array>
+    <string>$prefix/Cellar</string>
+    <string>$prefix/Caskroom</string>
+    <string>$prefix/Library/Taps</string>
+  </array>
+  <key>StartInterval</key><integer>86400</integer>
+  <key>ThrottleInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><false/>
+  <key>StandardOutPath</key><string>$BREW_SYNC_CONFIG_DIR/auto-backup.log</string>
+  <key>StandardErrorPath</key><string>$BREW_SYNC_CONFIG_DIR/auto-backup.log</string>
+</dict>
+</plist>
+PLIST
+    launchctl bootout "gui/$UID/$AUTO_AGENT_LABEL" 2>/dev/null || true
+    if ! launchctl bootstrap "gui/$UID" "$AUTO_AGENT_PLIST"; then
+        log_error "launchctl bootstrap failed"
+        return 1
+    fi
+    log_success "Watcher enabled (Cellar, Caskroom, Taps + once a day)"
+    return 0
+}
+
+auto_agent_uninstall() {
+    launchctl bootout "gui/$UID/$AUTO_AGENT_LABEL" 2>/dev/null || true
+    rm -f "$AUTO_AGENT_PLIST"
+    log_success "Watcher disabled"
+    return 0
+}
+
+do_auto() {
+    local action="${1:-status}"
+    case "$action" in
+        on|install|enable)
+            auto_hook_install
+            auto_agent_install || true
+            log_info "Reload your shell for the hook to take effect: exec \$SHELL -l"
+            ;;
+        off|uninstall|disable)
+            auto_hook_uninstall
+            auto_agent_uninstall
+            ;;
+        status)
+            echo "Shell hook:      $(auto_hook_status)"
+            echo "launchd watcher: $(auto_agent_status)"
+            ;;
+        -h|--help)
+            auto_usage
+            ;;
+        *)
+            log_error "Unknown auto action: $action"
+            auto_usage
+            exit 1
+            ;;
+    esac
+    return 0
+}
+
+auto_usage() {
+    echo "Usage: brew-sync auto [on|off|status]"
+    echo ""
+    echo "Keeps the backup fresh without being asked. Two layers:"
+    echo ""
+    echo "  Shell hook       wraps brew in your shell, so every install, upgrade,"
+    echo "                   uninstall or tap refreshes the backup within seconds"
+    echo "  launchd watcher  watches Cellar, Caskroom and Taps, catching brew run"
+    echo "                   outside an interactive shell, plus a daily sweep"
+    echo ""
+    echo "Both back up to your default profile and are quiet: a backup with no"
+    echo "changes writes no new snapshot."
+    echo ""
+    echo "Actions:"
+    echo "  on               Install the shell hook and the launchd watcher"
+    echo "  off              Remove both"
+    echo "  status           Report the state of each (default)"
+    echo ""
+    echo "Examples:"
+    echo "  brew-sync auto on        # Enable automatic backups"
+    echo "  brew-sync auto status    # Check what is enabled"
+}
+
+# The test suite sources this script to exercise its functions directly. Stop
+# here in that case, so sourcing does not run a command.
+if [ -n "${BREW_SYNC_LIB_ONLY:-}" ]; then
+    return 0 2>/dev/null || true
+fi
+
 # Print usage if no arguments
 if [ $# -eq 0 ]; then
     usage
@@ -4165,6 +5054,14 @@ case "$1" in
     profile)
         shift
         manage_profiles "$@"
+        ;;
+    adopt)
+        shift
+        do_adopt "$@"
+        ;;
+    auto)
+        shift
+        do_auto "$@"
         ;;
     cleanup)
         shift

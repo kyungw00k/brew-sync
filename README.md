@@ -25,6 +25,8 @@ That's it! All your Homebrew packages, GUI apps, and Mac App Store apps are now 
 - **Flexible storage**: iCloud, Dropbox, Google Drive, Git, or local-only
 - **Local option**: `.brew-sync` for single-Mac or privacy-conscious users
 - **Complete coverage**: Homebrew + Cask apps + Mac App Store apps  
+- **App adoption**: Hand manually-installed apps over to Homebrew with `adopt`
+- **Automatic backups**: `auto on` refreshes the backup after every brew change
 - **Profiles**: Different setups for work, personal, development
 - **Machine-specific defaults**: Automatically loads per-machine default profile
 - **Safe profile editing**: Edit package lists with diff preview and confirmation
@@ -108,6 +110,15 @@ brew-sync history                  # Show backup history for default profile
 brew-sync history work             # Show backup history for specific profile
 brew-sync rollback                 # Interactive rollback for default profile
 brew-sync rollback work 2          # Rollback work profile to 2nd backup
+# Adopt apps installed outside Homebrew
+brew-sync adopt --dry-run          # See which apps brew could take over
+brew-sync adopt                    # Adopt the confident matches
+brew-sync adopt --quit             # Close running apps as needed
+
+# Automatic backups
+brew-sync auto on                  # Back up after every brew change
+brew-sync auto status              # Check what is enabled
+
 brew-sync update               # Update to latest version
 brew-sync update --check       # Check for updates only
 brew-sync uninstall            # Uninstall brew-sync
@@ -118,8 +129,8 @@ brew-sync backup --help         # Show backup options and usage
 brew-sync restore --help        # Show restore options and usage
 brew-sync <command> --help      # Most commands support --help
 
-# Commands with --help support (10 out of 13 commands):
-# backup, restore, status, history, rollback, edit, set, remove, cleanup, update
+# Commands with --help support (12 out of 15 commands):
+# backup, restore, status, history, rollback, edit, set, remove, adopt, auto, cleanup, update
 # Note: 'help' shows all commands, 'uninstall' and 'profile' (deprecated) are without --help
 ```
 
@@ -231,6 +242,168 @@ brew-sync cleanup --keep-history 3 --dry-run
 - **User confirmation**: Always prompts before making changes
 - **Preview mode**: `--dry-run` shows exactly what will happen
 - **Smart retention**: Configurable history cleanup prevents unlimited storage growth
+
+## Adopting apps you installed by hand
+
+Most Macs have apps that never came from Homebrew: downloaded from a vendor's
+site, dragged out of a DMG, or installed from the App Store. They are invisible
+to `backup`, so they never reach your other Mac.
+
+`brew-sync adopt` scans `/Applications` and `~/Applications`, matches each
+`.app` against the cask catalogue, and hands the confident matches over to
+Homebrew — reusing the copy already on disk wherever the versions line up.
+
+```bash
+$ brew-sync adopt --dry-run
+
+to adopt (3)
+  Parallels Desktop                  26.4.1             -> parallels
+  Antigravity IDE                    2.5.5              -> antigravity-ide
+  Flux                               42.2               -> flux-app
+
+to replace (5)
+  Google Chrome                      151.0.7922.173     -> google-chrome
+  ChatGPT                            26.727.51351       -> chatgpt
+  ...
+
+vendor installer (6)
+  Citrix Workspace                   23.01.0            -> citrix-workspace
+  zoom.us                            7.1.0 (83064)      -> zoom
+  ...
+```
+
+Once adopted, the apps show up in `brew list --cask`, land in your Brewfile on
+the next backup, and `brew-sync restore` installs them on your other Mac.
+
+### How the matching decides
+
+Each `.app` is matched using five signals, strongest first: the `.app` filename
+declared in a cask's `app` artifact, a bundle identifier from the cask's
+`uninstall` stanza, an exact name match, lexical kinship between the app name
+and the cask token, and finally a bundle identifier from the `zap` stanza.
+Candidates are then corrected: a token whose name is unrelated to the app loses
+points, and a cask publishing bundle identifiers from a *different* vendor than
+the app's own is penalised heavily.
+
+That last rule matters more than it sounds. Elgato Camera Hub ships
+DisplayLink's drivers and claims `com.displaylink.DisplayLinkUserAgent` in its
+`uninstall` stanza, so a naive bundle-ID match sends `DisplayLink Manager.app`
+to the wrong cask. Copilot Money installs as `Copilot.app`, colliding with
+Microsoft Copilot. Both are caught.
+
+Results are bucketed, and only the confident buckets are acted on by default:
+
+| Bucket | Meaning | Action |
+| --- | --- | --- |
+| `to adopt` | versions match | `--adopt` in place — no download, no move |
+| `to replace` | versions differ | download, set the old copy aside, install |
+| `vendor installer` | cask ships a `pkg` | download, set the old copy aside, run the vendor installer |
+| `unsure` | confidence below 85 | only with `--include-unsure` |
+| `App Store` | confident match **and** a `_MASReceipt` | only with `--include-mas` |
+| `already in brew` | the cask is installed already | nothing to do |
+| `part of another cask` | helper app of a cask already listed | never |
+| `no cask` | no match | never |
+
+The confidence gate runs before the App Store check, not after it: a
+`_MASReceipt` on an app whose cask match scored 55 puts it in `unsure`, never in
+a bucket that moves the bundle. Apple's own apps (`com.apple.*`) are skipped
+entirely.
+
+Note that `to replace` means the versions *differ*, not that the cask is ahead.
+A hand-updated app can be newer than its cask, and adopting it is then a
+downgrade — the copy set aside is how you get back.
+
+### Nothing is deleted
+
+No bucket removes an app and no bucket overwrites one in place. Every bucket
+that has to make room — the version swap, the vendor installer, the App Store
+replacement, or a move out of `~/Applications` into the cask `appdir` — *moves*
+the existing bundle into a per-run recovery directory first, and prints where it
+went:
+
+```
+~/.config/brew-sync/recovery/2026-09-10_143012/Copilot.app
+```
+
+The order is fixed and has no exception: download, set aside, install. If the
+recovery directory cannot be created, adoption stops *before* the install rather
+than printing a warning and carrying on. If the install fails anyway, every move
+that run made is undone and the app returns to its original path.
+
+`brew install --cask --force` is deliberately not used anywhere, and there is a
+test asserting it never appears. `--force` deletes whatever occupies the target
+before installing and keeps no copy of it, so an install that fails afterwards
+leaves you with no app and nothing to roll back to.
+
+The recovery directory is left for you to delete once the new version has proven
+itself.
+
+An app that is currently running is skipped rather than replaced — overwriting
+the bundle of a live process can corrupt it. `--quit` closes those apps instead
+(asking politely, then `TERM`, then `KILL`) and reopens them once the run
+finishes.
+
+`brew-sync adopt` exits non-zero if anything was left undone — a failed install,
+an app skipped for a missing sudo ticket, an app skipped for being open — so
+`brew-sync adopt -y || exit 1` in a provisioning script means what it looks like.
+
+### The sudo guard
+
+Cask installs can need `sudo` partway through. If `sudo` cannot prompt — no TTY,
+a cron job, an agent-driven shell — Homebrew rolls back by **deleting the app
+and purging its backup**, leaving you with nothing.
+
+So the ticket is taken up front, before anything is touched. If any cask in the
+run declares a `pkg`, `installer`, `preflight_steps` or `postflight_steps`
+artifact, `brew-sync adopt` asks for the password once and installs a session
+rule so it is not asked again from the pseudo-terminals Homebrew opens for those
+steps. With no TTY it cannot ask, so those casks are **skipped and reported,
+never started**.
+
+The rule lives in `/etc/sudoers.d/brew-sync-session`, applies only to the user
+who started the run, is validated with `visudo -c` before it is installed, and
+is removed when the run ends. A run killed outright can leave it behind:
+`brew-sync adopt --sudo-status` says whether one is there,
+`brew-sync adopt --sudo-clean` removes it.
+
+### Adopt options
+
+```bash
+brew-sync adopt --dry-run           # Show the scan and stop
+brew-sync adopt                     # Adopt the confident matches
+brew-sync adopt --quit              # Close running apps as needed, reopen after
+brew-sync adopt --include-unsure    # Also adopt matches below the threshold
+brew-sync adopt --include-mas       # Also replace App Store versions
+brew-sync adopt -y                  # Skip the confirmation prompt
+```
+
+Two settings live in `~/.config/brew-sync/`, one value per file:
+
+| File | Default | Meaning |
+| --- | --- | --- |
+| `sudo_minutes` | `30` | lifetime of the session sudo rule, digits only |
+| `quit_wait` | `15` | seconds `--quit` waits for an app to close before `TERM` |
+
+## Automatic backups
+
+`brew-sync auto on` keeps the backup fresh without being asked, in two layers:
+
+```bash
+brew-sync auto on        # Enable
+brew-sync auto status    # See what is enabled
+brew-sync auto off       # Disable and clean up
+```
+
+- **Shell hook** — wraps `brew` in your startup file, so every `install`,
+  `upgrade`, `uninstall`, `tap`, `link` or `pin` refreshes the backup within
+  seconds of the command finishing.
+- **launchd watcher** — watches `Cellar`, `Caskroom` and `Taps`, catching `brew`
+  run outside an interactive shell (scripts, other agents), plus a daily sweep.
+
+Both back up to your default profile and are quiet: they write to the backup
+only when the package list actually changed, so your history does not fill up
+with identical snapshots. `brew-sync auto off` removes the hook from every
+startup file it touched and unloads the launchd agent.
 
 ## Real-world example
 
@@ -347,6 +520,7 @@ brew-sync update --check            # Check for updates only
 ### Essential
 - macOS 10.12+
 - Homebrew (latest recommended)
+- Python 3.9+ (ships with macOS) — only for `brew-sync adopt`
 
 ### Optional (based on your choice)
 - **Multi-Mac sync**: iCloud Drive, Dropbox, Google Drive, OneDrive, or Git repository

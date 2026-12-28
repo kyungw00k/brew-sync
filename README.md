@@ -2,6 +2,10 @@
 
 > Keep your Homebrew packages synchronized across multiple Macs
 
+![Backup on one Mac, restore on another](docs/demo.gif)
+
+*Recorded with a sample package list*
+
 ## What does it do?
 
 **The Problem**: You have multiple Macs and want the same apps and tools on all of them.
